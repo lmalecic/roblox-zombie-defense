@@ -1,0 +1,186 @@
+--!strict
+-- LOCATION: ReplicatedStorage/Controllers/DataController
+--[[
+    Controller responsible for managing player data using a Replica.
+    It listens for changes to the data, keeping it in sync with the server and provides signals for other client-side scripts to react to those changes.
+
+    Usage:
+    - Use DataController:GetData() to access the player's data.
+    - Use DataController:GetValueChangedSignal(path) to get a signal that fires when a specific value changes.
+    - Use DataController:GetTableInsertedSignal(path) to get a signal for insertions.
+    - Use DataController:GetTableRemovedSignal(path) to get a signal for removals.
+
+    Please note that you should wait for the data replica to be ready before attempting to access the data.
+    You can use DataController:IsReady() to check if it's ready, or DataController:WaitForReady() to yield until it is.
+    Normally, this is handled for you if you're using the framework's controller system and not fetching data in the Init() method of a Controller,
+    but if you're accessing DataController from an external script, make sure to wait for it to be ready.
+]]
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local TableUtil = require(ReplicatedStorage.Utility.TableUtil)
+local DataConfiguration = require(ReplicatedStorage.Configuration.DataConfiguration)
+local Replica = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("ReplicaClient"))
+
+local LocalPlayer = game:GetService("Players").LocalPlayer :: Player
+
+local WAITFORREADY_YIELD_MESSAGE_AFTER = 5
+
+local valueChangeEvents: { [string]: BindableEvent } = {}
+local tableInsertEvents: { [string]: BindableEvent } = {}
+local tableRemoveEvents: { [string]: BindableEvent } = {}
+
+local function dispatchValueChange(replica: Replica.Replica, dataPath: {any})
+    local currentPath = {}
+    for _, key in ipairs(dataPath) do
+        table.insert(currentPath, key)
+    end
+
+    for _ = #dataPath, 1, -1 do
+        local pathString = TableUtil.PathToString(currentPath)
+        local event = valueChangeEvents[pathString]
+        if event then
+            local updatedValue = TableUtil.GetAtPath(replica.Data, currentPath)
+            event:Fire(updatedValue)
+        end
+        table.remove(currentPath)
+    end
+end
+
+local function dispatchTableInsert(replica: Replica.Replica, dataPath: {any}, index: number, element: any)
+    local pathString = TableUtil.PathToString(dataPath)
+    local event = tableInsertEvents[pathString]
+    if event then
+        event:Fire(element, index)
+    end
+    dispatchValueChange(replica, dataPath)
+end
+
+local function dispatchTableRemove(replica: Replica.Replica, dataPath: {any}, index: number, element: any)
+    local pathString = TableUtil.PathToString(dataPath)
+    local event = tableRemoveEvents[pathString]
+    if event then
+        event:Fire(element, index)
+    end
+    dispatchValueChange(replica, dataPath)
+end
+
+type DataController = {
+    Replica: Replica.Replica?,
+    Init: (self: DataController) -> (),
+    GetData: (self: DataController) -> DataConfiguration.Data?,
+    GetValueChangedSignal: (self: DataController, dataPath: DataConfiguration.DataPath) -> RBXScriptSignal,
+    GetTableInsertedSignal: (self: DataController, dataPath: DataConfiguration.DataPath) -> RBXScriptSignal,
+    GetTableRemovedSignal: (self: DataController, dataPath: DataConfiguration.DataPath) -> RBXScriptSignal,
+    IsReady: (self: DataController) -> boolean,
+    WaitForReady: (self: DataController) -> ()
+}
+
+local DataController = {} :: DataController
+
+function DataController:Init()
+    Replica.OnNew(DataConfiguration.DATA_REPLICA_TOKEN, function(replica: Replica.Replica)
+        if replica.Tags.UserId == LocalPlayer.UserId then
+            replica:OnChange(function(action: "Set" | "SetValues" | "TableInsert" | "TableRemove", path: {any}, param1: any, param2: any?)
+                local dataPath = path
+                if action == "Set" then
+                    dispatchValueChange(replica, dataPath)
+                elseif action == "SetValues" then
+                    for k, _ in pairs(param1 :: {[string]: any}) do
+                        local subPath = table.clone(dataPath)
+                        table.insert(subPath, k)
+                        dispatchValueChange(replica, subPath)
+                    end
+                elseif action == "TableInsert" then
+                    local index = param2 :: number
+                    local element = param1 :: any
+                    dispatchTableInsert(replica, dataPath, index, element)
+                elseif action == "TableRemove" then
+                    local index = param2 :: number
+                    local element = param1 :: any
+                    dispatchTableRemove(replica, dataPath, index, element)
+                end
+            end)
+
+            self.Replica = replica
+            print("[DataController] Data replica ready!")
+        end
+    end)
+
+    -- Request the server to send replicas
+    Replica.RequestData()
+    self:WaitForReady() -- wait for the replica to be ready before continuing with other Controller initializations
+end
+
+--[[
+    Returns the player's data. Yields until the data replica is ready.
+]]
+function DataController:GetData(): DataConfiguration.Data?
+    if not self:IsReady() then
+        warn(`[{script.Name}] Attempted to get data before replica was ready, returning nil!`)
+        return nil
+    end
+    return (self.Replica :: Replica.Replica).Data
+end
+
+--[[
+    Returns a signal that fires when the value of a specific path in the player's data changes.
+    The signal returns the new value of the data as the parameter.
+]]
+function DataController:GetValueChangedSignal(dataPath: DataConfiguration.DataPath): RBXScriptSignal
+    local pathString = TableUtil.PathToString(dataPath)
+    if not valueChangeEvents[pathString] then
+        valueChangeEvents[pathString] = Instance.new("BindableEvent")
+    end
+
+    return valueChangeEvents[pathString].Event
+end
+
+--[[
+    Returns a signal that fires when an element is inserted into an array-like table at a specific path.
+    The signal passes the inserted element and the index.
+]]
+function DataController:GetTableInsertedSignal(dataPath: DataConfiguration.DataPath): RBXScriptSignal
+    local pathString = TableUtil.PathToString(dataPath)
+    if not tableInsertEvents[pathString] then
+        tableInsertEvents[pathString] = Instance.new("BindableEvent")
+    end
+    return tableInsertEvents[pathString].Event
+end
+
+--[[
+    Returns a signal that fires when an element is removed from an array-like table at a specific path.
+    The signal passes the removed element and the index.
+]]
+function DataController:GetTableRemovedSignal(dataPath: DataConfiguration.DataPath): RBXScriptSignal
+    local pathString = TableUtil.PathToString(dataPath)
+    if not tableRemoveEvents[pathString] then
+        tableRemoveEvents[pathString] = Instance.new("BindableEvent")
+    end
+    return tableRemoveEvents[pathString].Event
+end
+
+--[[
+    Checks if the data replica for the local player is ready.
+    Returns true if ready, false otherwise.
+]]
+function DataController:IsReady()
+    return self.Replica ~= nil
+end
+
+--[[
+    Waits until the data replica for the local player is available.
+    Use this in cases where you need to ensure the replica is ready before proceeding, such as when accessing the data from an external script outside the framework.
+]]
+function DataController:WaitForReady()
+    local startTime = tick()
+    while not self:IsReady() do
+        task.wait()
+
+        if startTime and tick() >= startTime + WAITFORREADY_YIELD_MESSAGE_AFTER then
+            warn(`[{script.Name}] Still waiting for data replica to be ready...`, debug.traceback("\n"))
+            startTime = nil
+        end
+    end
+end
+
+return DataController
